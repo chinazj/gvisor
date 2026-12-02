@@ -67,8 +67,16 @@ dependencies are wrapped in a build container. It is possible to use
 
 Make sure the following dependencies are installed:
 
-*   Linux 5.6+
+*   Linux 4.19+
 *   [Docker version 17.09.0 or greater][docker]
+
+On Linux versions older than 5.6, use `--overlay2=root:memory`. The default
+self-backed overlay and local checkpoint restore require Linux 5.6+.
+Mount hints must not select self-backed overlays, including pod- or
+container-shared mounts.
+On hosts without pidfds, process cleanup matches by PID and cannot prevent
+PID-reuse races. Containerd timeout recovery cannot forcibly terminate an
+unresponsive sandbox without a pinned process handle.
 
 ### Building
 

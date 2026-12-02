@@ -31,10 +31,25 @@ go_test(
     srcs = ["lisafs_test.go"],
     deps = [
         ":fs",
+        "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/lisafs",
         "//pkg/lisafs/testsuite",
         "//pkg/log",
+        "//pkg/seccomp",
         "//runsc/config",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
+    name = "parent_test",
+    size = "small",
+    srcs = ["parent_test.go"],
+    embed = [":fs"],
+    deps = [
+        "//pkg/seccomp",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 

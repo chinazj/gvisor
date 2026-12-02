@@ -31,6 +31,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
@@ -54,6 +55,52 @@ func TestMain(m *testing.M) {
 				fmt.Fprintf(os.Stderr, "unix.Pause() = %v, want EINTR\n", err)
 				os.Exit(1)
 			}
+		}
+	case "exit-leader":
+		ready := make(chan struct{})
+		go func() {
+			runtime.LockOSThread()
+			close(ready)
+			for {
+				_ = unix.Pause()
+			}
+		}()
+		<-ready
+		_, _, _ = unix.RawSyscall(unix.SYS_EXIT, 0, 0, 0)
+		os.Exit(1)
+	case "relay", "relay-exit-leader":
+		mode := "pause"
+		if os.Getenv(testProcessEnv) == "relay-exit-leader" {
+			mode = "exit-leader"
+		}
+		cmd := testProcess(mode)
+		if err := cmd.Start(); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		_, _ = fmt.Println(cmd.Process.Pid)
+		_ = cmd.Wait()
+		os.Exit(0)
+	case "no-pidfd":
+		program := seccomp.Program{
+			RuleSets: []seccomp.RuleSet{{
+				Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+					unix.SYS_PIDFD_OPEN: seccomp.MatchAll{},
+				}),
+				Action: seccomp.ReturnError.Code(uint16(unix.ENOSYS)),
+			}},
+			Options: seccomp.ProgramOptions{
+				DefaultAction: seccomp.Allow,
+				BadArchAction: seccomp.KillProcess,
+			},
+		}
+		instrs, _, err := program.Build()
+		if err == nil {
+			err = seccomp.SetFilter(instrs)
+		}
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "cannot disable pidfd_open: %v\n", err)
+			os.Exit(1)
 		}
 	}
 	os.Exit(m.Run())
@@ -169,6 +216,154 @@ func TestIsProcessRunning(t *testing.T) {
 	if got, err := IsProcessRunning(pid, 0); err != nil || got {
 		t.Errorf("IsProcessRunning(%d) after reaping = (%t, %v), want (false, nil)", pid, got, err)
 	}
+}
+
+func TestProcessWithoutPIDFD(t *testing.T) {
+	if os.Getenv(testProcessEnv) != "no-pidfd" {
+		cmd := testProcess("no-pidfd")
+		cmd.Args = append(cmd.Args, "-test.run=^(TestIsProcessRunning|TestProcessWithoutPIDFD)$", "-test.v")
+		cmd.Stderr = nil
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("tests without pidfd_open failed: %v\n%s", err, out)
+		}
+		return
+	}
+	if fd, err := unix.PidfdOpen(os.Getpid(), 0); err != unix.ENOSYS {
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
+		t.Fatalf("pidfd_open = %v, want ENOSYS", err)
+	}
+	if identity, err := ProcessIdentity(os.Getpid()); err != nil || identity != 0 {
+		t.Errorf("ProcessIdentity = (%d, %v), want (0, nil)", identity, err)
+	}
+	for _, pid := range []int{0, -1} {
+		if err := KillProcess(pid, 0); err != nil {
+			t.Errorf("KillProcess(%d) = %v, want nil", pid, err)
+		}
+		if _, err := ProcessIdentity(pid); !errors.Is(err, unix.ESRCH) {
+			t.Errorf("ProcessIdentity(%d) = %v, want ESRCH", pid, err)
+		}
+	}
+	for _, timeout := range []time.Duration{-time.Second, 0, 20 * time.Millisecond} {
+		if err := WaitForNonChildExit(os.Getpid(), 0, timeout); err == nil {
+			t.Errorf("WaitForNonChildExit with timeout %v succeeded for a live process", timeout)
+		}
+	}
+	if _, err := IsProcessRunning(os.Getpid(), 1); !errors.Is(err, unix.ENOSYS) {
+		t.Errorf("IsProcessRunning with an identity = %v, want ENOSYS", err)
+	}
+	if err := KillProcess(os.Getpid(), 1); !errors.Is(err, unix.ENOSYS) {
+		t.Fatalf("KillProcess with an identity = %v, want ENOSYS", err)
+	}
+	if err := WaitForNonChildExit(os.Getpid(), 1, time.Second); !errors.Is(err, unix.ENOSYS) {
+		t.Errorf("WaitForNonChildExit with an identity = %v, want ENOSYS", err)
+	}
+	t.Run("non-leader thread", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		tid := unix.Gettid()
+		if tid == os.Getpid() {
+			t.Fatal("test must run on a non-leader thread")
+		}
+		if running, err := IsProcessRunning(tid, 0); err != nil || running {
+			t.Errorf("IsProcessRunning(%d) = (%t, %v), want (false, nil)", tid, running, err)
+		}
+		if _, err := ProcessIdentity(tid); !errors.Is(err, unix.ESRCH) {
+			t.Errorf("ProcessIdentity(%d) = %v, want ESRCH", tid, err)
+		}
+		if err := KillProcess(tid, 0); err != nil {
+			t.Errorf("KillProcess(%d) = %v, want nil", tid, err)
+		}
+	})
+
+	cmd := testProcess("pause")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	pid := cmd.Process.Pid
+	if err := KillProcess(pid, 0); err != nil {
+		t.Fatalf("KillProcess(%d): %v", pid, err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Error("process exited cleanly, want SIGKILL")
+	}
+	if err := KillProcess(pid, 0); err != nil {
+		t.Errorf("KillProcess for a missing process: %v", err)
+	}
+	if _, err := ProcessIdentity(pid); !errors.Is(err, unix.ESRCH) {
+		t.Errorf("ProcessIdentity for a missing process = %v, want ESRCH", err)
+	}
+	if err := WaitForNonChildExit(pid, 0, time.Second); err != nil {
+		t.Errorf("WaitForNonChildExit for a missing process: %v", err)
+	}
+
+	relay := testProcess("relay-exit-leader")
+	pipe, err := relay.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := relay.Start(); err != nil {
+		t.Fatal(err)
+	}
+	nonChildPID := 0
+	t.Cleanup(func() {
+		if nonChildPID > 0 {
+			_ = unix.Kill(nonChildPID, unix.SIGKILL)
+		}
+		_ = relay.Process.Kill()
+		_ = relay.Wait()
+	})
+	if _, err := fmt.Fscanln(pipe, &nonChildPID); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		state, threads, err := procProcessState(nonChildPID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state == 'Z' {
+			if threads <= 1 {
+				t.Fatal("exited leader has no live worker")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("thread-group leader did not exit")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if running, err := IsProcessRunning(nonChildPID, 0); err != nil || !running {
+		t.Fatalf("process with an exited leader is not running: %v", err)
+	}
+	if err := WaitForNonChildExit(nonChildPID, 0, 20*time.Millisecond); err == nil {
+		t.Error("waiting for a live non-child process succeeded")
+	}
+	status, err := os.Open(fmt.Sprintf("/proc/%d/status", nonChildPID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer status.Close()
+	done := make(chan error, 1)
+	go func() { done <- WaitForNonChildExit(nonChildPID, 0, 5*time.Second) }()
+	if err := KillProcess(nonChildPID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Errorf("waiting for non-child exit: %v", err)
+	}
+	if err := relay.Wait(); err != nil {
+		t.Error(err)
+	}
+	if _, _, err := readProcessState(status, nonChildPID); !errors.Is(err, unix.ESRCH) {
+		t.Errorf("reading status after reaping = %v, want ESRCH", err)
+	}
+	nonChildPID = 0
 }
 
 func TestWaitForReadyHappy(t *testing.T) {

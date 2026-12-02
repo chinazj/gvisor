@@ -19,6 +19,7 @@ package specutils
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -668,6 +669,9 @@ func IsProcessRunning(pid int, identity uint64) (bool, error) {
 		return false, nil
 	}
 	pidfd, err := OpenProcess(pid, identity)
+	if err == unix.ENOSYS && identity == 0 {
+		return isProcessRunningInProcfs(pid)
+	}
 	if err != nil {
 		if err == unix.ESRCH {
 			return false, nil
@@ -696,6 +700,10 @@ const PIDFS_MAGIC = 0x50494446
 // that is stable and unique. Returns 0 on hosts without `pidfs`.
 func ProcessIdentity(pid int) (uint64, error) {
 	pidfd, err := OpenProcess(pid, 0)
+	if err == unix.ENOSYS {
+		_, _, err := procProcessState(pid)
+		return 0, err
+	}
 	if err != nil {
 		return 0, fmt.Errorf("cannot open pidfd for process %d: %w", pid, err)
 	}
@@ -720,7 +728,7 @@ func pidfdIdentity(pidfd int) (uint64, error) {
 
 // OpenProcess returns a pidfd for the process with the given PID and
 // identity, or `unix.ESRCH` if there is no such process.
-// If `identity` is 0, is matches any process with the given PID.
+// If `identity` is 0, it matches any process with the given PID.
 func OpenProcess(pid int, identity uint64) (int, error) {
 	pidfd, err := unix.PidfdOpen(pid, 0)
 	if err == unix.EINVAL {
@@ -740,12 +748,99 @@ func OpenProcess(pid int, identity uint64) (int, error) {
 	return pidfd, nil
 }
 
+// procProcessState returns the state and thread count of a process from procfs.
+// Nonpositive PIDs, non-leader threads, and missing processes return ESRCH.
+func procProcessState(pid int) (byte, int, error) {
+	if pid <= 0 {
+		return 0, 0, unix.ESRCH
+	}
+	f, err := os.Open(fmt.Sprintf("/proc/%d/status", pid))
+	if os.IsNotExist(err) || errors.Is(err, unix.ESRCH) {
+		return 0, 0, unix.ESRCH
+	}
+	if err != nil {
+		return 0, 0, fmt.Errorf("cannot open status for process %d: %w", pid, err)
+	}
+	defer f.Close()
+	return readProcessState(f, pid)
+}
+
+func readProcessState(f *os.File, pid int) (byte, int, error) {
+	data, err := io.ReadAll(f)
+	if errors.Is(err, unix.ESRCH) {
+		return 0, 0, unix.ESRCH
+	}
+	if err != nil {
+		return 0, 0, fmt.Errorf("cannot read status for process %d: %w", pid, err)
+	}
+	var state byte
+	tgid := 0
+	threads := 0
+	for remaining := data; len(remaining) != 0; {
+		var line []byte
+		line, remaining, _ = bytes.Cut(remaining, []byte("\n"))
+		key, value, _ := bytes.Cut(line, []byte(":"))
+		value = bytes.TrimSpace(value)
+		switch string(key) {
+		case "State":
+			if len(value) != 0 {
+				state = value[0]
+			}
+		case "Tgid":
+			tgid, err = strconv.Atoi(string(value))
+			if err != nil {
+				return 0, 0, fmt.Errorf("invalid thread group for process %d: %w", pid, err)
+			}
+		case "Threads":
+			threads, err = strconv.Atoi(string(value))
+			if err != nil {
+				return 0, 0, fmt.Errorf("invalid thread count for process %d: %w", pid, err)
+			}
+		}
+		if state != 0 && tgid > 0 && threads > 0 {
+			break
+		}
+	}
+	if state == 0 || tgid <= 0 || threads <= 0 {
+		return 0, 0, fmt.Errorf("incomplete status for process %d", pid)
+	}
+	if tgid != pid {
+		return 0, 0, unix.ESRCH
+	}
+	return state, threads, nil
+}
+
+func isProcessRunningInProcfs(pid int) (bool, error) {
+	state, threads, err := procProcessState(pid)
+	if err == unix.ESRCH {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	// An exited leader remains a zombie while other threads are alive.
+	return threads > 1 || (state != 'Z' && state != 'X' && state != 'x'), nil
+}
+
 // KillProcess sends SIGKILL to the process with the given PID and
 // ProcessIdentity, if it exists.
 // If `identity` is zero, the process with PID `pid` is killed regardless
-// of its identity.
+// of its identity. On hosts without pidfds, PID reuse can race with signaling.
 func KillProcess(pid int, identity uint64) error {
+	if pid <= 0 {
+		return nil
+	}
 	pidfd, err := OpenProcess(pid, identity)
+	if err == unix.ENOSYS && identity == 0 {
+		running, err := isProcessRunningInProcfs(pid)
+		if err != nil || !running {
+			return err
+		}
+		if err := unix.Kill(pid, unix.SIGKILL); err != nil && err != unix.ESRCH {
+			return fmt.Errorf("cannot kill process %d: %w", pid, err)
+		}
+		return nil
+	}
 	if err == unix.ESRCH {
 		return nil
 	}
@@ -769,6 +864,20 @@ func WaitForNonChildExit(pid int, identity uint64, timeout time.Duration) error 
 		return fmt.Errorf("invalid pid: %d", pid)
 	}
 	pidfd, err := OpenProcess(pid, identity)
+	if err == unix.ENOSYS && identity == 0 {
+		deadline := time.Now().Add(timeout)
+		for {
+			running, err := isProcessRunningInProcfs(pid)
+			if err != nil || !running {
+				return err
+			}
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return fmt.Errorf("process %d is still running after %v", pid, timeout)
+			}
+			time.Sleep(min(remaining, 10*time.Millisecond))
+		}
+	}
 	if err == unix.ESRCH {
 		return nil // Already gone.
 	}

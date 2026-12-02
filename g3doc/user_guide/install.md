@@ -2,7 +2,15 @@
 
 [TOC]
 
-> Note: gVisor supports x86\_64 and ARM64, and requires Linux 5.6+.
+> Note: gVisor supports x86\_64 and ARM64, and requires Linux 4.19+.
+
+On Linux versions older than 5.6, use `--overlay2=root:memory`. The default
+self-backed overlay and local checkpoint restore require Linux 5.6+.
+Mount hints must not select self-backed overlays, including pod- or
+container-shared mounts.
+On hosts without pidfds, process cleanup matches by PID and cannot prevent
+PID-reuse races. Containerd timeout recovery cannot forcibly terminate an
+unresponsive sandbox without a pinned process handle.
 
 ## Install from an `apt` repository {#apt}
 

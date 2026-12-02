@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -308,16 +309,48 @@ func (fd *controlFDLisa) getParentFD() (int, string, error) {
 		log.Warningf("getParentFD() call on the root")
 		return -1, "", unix.EINVAL
 	}
-	// As a defense-in-depth measure, do not follow symlinks in the parent's path
-	// to prevent attackers from redirecting the parent to a different location.
-	// Unlike openat(2), openat2(2) fails with EINVAL when O_PATH is combined
-	// with flags other than O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW, so
-	// openFlags (which has O_NOCTTY) can't be used here.
-	parent, err := unix.Openat2(unix.AT_FDCWD, path.Dir(filePath), &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW,
+	parent, err := openDirectoryNoSymlinks(path.Dir(filePath))
+	return parent, path.Base(filePath), err
+}
+
+// openDirectoryNoSymlinks opens an absolute directory path without following
+// symlinks in any component.
+func openDirectoryNoSymlinks(name string) (int, error) {
+	fd, err := unix.Openat2(-1, name, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
 		Resolve: unix.RESOLVE_NO_SYMLINKS,
 	})
-	return parent, path.Base(filePath), err
+	if err != unix.ENOSYS {
+		return fd, err
+	}
+	return walkDirectoryNoSymlinks(name)
+}
+
+// walkDirectoryNoSymlinks resolves each component relative to an open directory
+// so that concurrent replacements cannot cause symlinks to be followed.
+func walkDirectoryNoSymlinks(name string) (int, error) {
+	if !path.IsAbs(name) {
+		return -1, unix.EINVAL
+	}
+	const flags = unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	fd, err := unix.Open("/", flags, 0)
+	if err != nil {
+		return -1, err
+	}
+	for remaining := name[1:]; remaining != ""; {
+		var component string
+		component, remaining, _ = strings.Cut(remaining, "/")
+		if component == "" {
+			continue
+		}
+		next, err := unix.Openat(fd, component, flags, 0)
+		_ = unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
 }
 
 // FD implements lisafs.ControlFDImpl.FD.

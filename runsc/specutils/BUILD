@@ -48,6 +48,7 @@ go_test(
     ],
     embed = [":specutils"],
     deps = [
+        "//pkg/seccomp",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//runsc/config",
         "//runsc/flag",
